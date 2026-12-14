@@ -294,3 +294,70 @@ sentences to OpenAI `gpt-4o-mini` (or `KOREAN_TRANSLATION_MODEL`) and validates
 one translation per sentence. A failed translation is shown as unavailable,
 not fabricated. The request uses the existing `OPENAI_API_KEY`; no key is sent
 to the browser. Streaming text displays while translations are pending.
+
+## Korean Coach 2.0
+
+On both Anam and Luna B, the coach works in companion, Korean practice and
+business mode. The **自動糾錯** switch is on by default and can be turned off
+without stopping the session. The setting is local to this browser. When a
+message contains Hangul, the browser sends the current mode and the entire
+accepted text or final speech transcript, including any mixed-language text,
+to the authenticated `POST /api/korean/coach` endpoint. It uses OpenAI
+`KOREAN_TRANSLATION_MODEL` (default `gpt-4o-mini`) with the existing
+`OPENAI_API_KEY`. This is an additional billable request even when another
+conversation provider is selected. Set `APP_ORIGIN` to the browser's exact
+origin without a trailing slash, or use Render's `RENDER_EXTERNAL_URL`.
+
+- The original turn stays in conversation memory. AI edits, reasons, everyday
+  Korean and business honorifics appear separately. Suggestions disappear on
+  reload. Click **AI 糾錯** to analyze a saved turn in the current mode. Old
+  turns are never automatically submitted for correction. A failed check
+  offers retry and does not affect progress or block conversation.
+- Hover, focus or tap a Korean word in a turn or suggestion for a contextual
+  gloss, grammar and Hanja breakdown when available. AI language analysis
+  can be wrong. **加入單字庫** saves the word and up to 400 characters of context.
+- **慢速 0.75×** plays one sentence through the existing xAI replay endpoint
+  using `XAI_API_KEY` and `XAI_TTS_VOICE`. The browser adjusts the playback
+  rate and caches up to eight small clips in memory. The original whole-reply
+  control remains available. Coach inputs are limited to 4,000 characters
+  and individual TTS requests to 2,000. Per-minute limits per IP are 20 for
+  correction, 20 for lookup and 8 for replay.
+- In **跟讀**, choose 0.75× or 1×, play the model, record up to 30 seconds,
+  then listen back or compare the two recordings in order. Recording requires
+  HTTPS or localhost, microphone permission and MediaRecorder. The learner's
+  practice audio stays in memory and is discarded on close or tab hide.
+  No pronunciation score is inferred. Live microphone forwarding pauses
+  during sentence practice and while the tab is hidden. Closing the dialog
+  normally restores the prior mute setting. Interrupted shadowing leaves
+  hands-free input muted until manually re-enabled.
+- **智慧複習** uses FSRS-6 via `ts-fsrs`. Due cards precede new ones. Reveal
+  the answer and choose one of four ratings to schedule the next review.
+  Existing words start as new cards and retain their quiz counts. The
+  original **單字測驗** changes counts independently of FSRS scheduling.
+  The **易忘單字** list uses misses, lapses and hard ratings.
+- **個人弱點** tracks the last 100 checked message IDs and categories in
+  localStorage. Each category counts once per message. Optional phrasing
+  alternatives do not count as mistakes. The most frequent category gets
+  a practice tip. **清除糾錯統計** resets these statistics separately from
+  conversation memory and the vocabulary bank. Clearing conversation memory
+  retains saved vocabulary examples, review schedules and category counts.
+  Data is local to the browser profile, shared by anyone using that profile.
+
+### Reproduce the checks
+
+Use Node 22, a local Chromium installation or Playwright's Chromium, and a
+free localhost port 18788. The browser harness serves the production build
+with test-only login credentials and no provider keys. It exercises real
+browser audio APIs with synthetic inputs and mocks provider calls.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+npm test
+# Set CHROMIUM_PATH to the browser executable if using system Chromium.
+node tests/run-wardrobe-browser.mjs
+```
+
+Before release, check correction quality, speech intelligibility and echo
+isolation with the configured providers and a physical microphone on the
+intended desktop and mobile browsers.

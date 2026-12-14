@@ -1,0 +1,45 @@
+.dh-word-wrap { max-width: 100%; }
+.dh-app button.dh-word { min-height: 24px; max-width: 100%; overflow-wrap: anywhere; }
+.dh-app button.dh-word[aria-expanded=true] {
+  color: #b8e8d7;
+  background: #2b4948;
+  border-bottom-style: solid;
+}
+
+.dh-app .dh-word-card {
+  position: fixed;
+  z-index: 30;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  background: #172e32;
+  border-color: #507d74;
+  border-radius: 14px;
+  gap: 8px;
+  padding: 14px;
+  font: 14px/1.55 Inter, system-ui, sans-serif;
+  text-align: left;
+}
+.dh-word-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dh-app .dh-word-heading strong { font-size: 20px; font-weight: 600; }
+.dh-app .dh-word-heading button {
+  display: grid;
+  place-items: center;
+  min-height: 34px;
+  min-width: 34px;
+  padding: 0;
+  background: transparent;
+}
+.dh-word-detail {
+  display: grid;
+  gap: 2px;
+  padding-top: 7px;
+  border-top: 1px solid #365457;
+}
+.dh-word-detail > span:first-child { font-size: 12px; color: #9cdeca; font-weight: 600; }
+.dh-app .dh-word-card > button { color: #0a211b; background: #b8e8d7; font-weight: 600; }

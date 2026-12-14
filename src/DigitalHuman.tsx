@@ -8,9 +8,11 @@ import { PcmPlayback } from '../shared/pcm-playback.mjs';
 import { useSharedMemory, getMemory, memoryStorageFailed } from './sharedMemory';
 import { normalizeHistory } from '../shared/memory.mjs';
 import { koreanSentences, isKoreanSentence } from '../shared/korean-sentences.mjs';
-import { KoreanText, VocabularySection } from './KoreanVocabulary';
+import { VocabularySection } from './KoreanVocabulary';
+import { CoachSwitch, Correction, KoreanLines } from './KoreanCoach';
+import { useKoreanCoach, type Mode } from './useKoreanCoach';
+import { PracticeDialog, useSentencePractice } from './SentencePractice';
 type TurnMode = 'manual' | 'automatic';
-type Mode = 'companion' | 'korean' | 'business';
 type Entry = { id: string; role: 'user' | 'assistant'; text: string; time: string };
 type Configuration = { configured: boolean; sandbox: boolean; roles: string[]; characters?: string[] };
 type Session = { id: string; url: string; token: string; ticket: string; sandbox: boolean; sessionToken?: string };
@@ -133,6 +135,31 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
   const pendingText = useRef<{id: string; text: string} | undefined>(undefined);
   const [textSending, setTextSending] = useState(false);
   const [recordingNow, setRecordingNow] = useState(false); const [finishing, setFinishing] = useState(false);
+  const coach = useKoreanCoach(entries, mode);
+  const captureNode = useRef<AudioWorkletNode | null>(null);
+  const practice = useSentencePractice(speaking || recordingNow || !!replaying || textSending || status === 'connecting', () => {
+    if (turnMode === 'automatic' && !muteRef.current && socket.current?.readyState === WebSocket.OPEN) {
+      toggleMute();
+      setNotice('跟讀已中斷。為保護隱私，已暫停對話收音，按「開啟麥克風」即可繼續。');
+    }
+  });
+  const practicing = !!practice.shadow || !!practice.playing;
+  useEffect(() => {
+    // Pause at the source too. A hidden live tab must not forward another
+    // tab's shadowing exercise to the conversation provider.
+    const sync = () => captureNode.current?.port.postMessage({ paused: practicing || document.hidden });
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, [practicing, status]);
+  useEffect(() => {
+    if (!entries.length) {
+      practice.interrupt();
+      practice.clearClips();
+      setKoreanTranslations({});
+      translationRequests.current.clear();
+    }
+  }, [entries.length]);
   const messages = useRef<HTMLDivElement>(null);
   const followMessages = useRef(true);
   async function request<T>(path: string, body?: object): Promise<T> {
@@ -140,11 +167,13 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
     const value = await res.json(); if (!res.ok) throw Error(value.error || `Request failed: ${res.status}`); return value;
   }
   async function stop() {
+    practice.close();
     stopReplay();
     clearPcm(); pcmPlayback.current = undefined; pendingText.current = undefined; setTextSending(false); recording.current = false; setRecordingNow(false); setFinishing(false);
     generation.current++; busy.current = false;
     const previousAnam = anamClient.current; anamClient.current = undefined; anamAudio.current = undefined;
     void previousAnam?.stopStreaming().catch(() => {}); socket.current?.close(); socket.current = undefined;
+    captureNode.current = null;
     media.current?.getTracks().forEach(t => t.stop()); media.current = undefined;
     void context.current?.close().catch(() => {}); context.current = undefined;
     void room.current?.disconnect(); room.current = undefined;
@@ -169,7 +198,7 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
   useEffect(() => {
     const panel = messages.current;
     if (panel && followMessages.current) panel.scrollTop = panel.scrollHeight;
-  }, [entries]);
+  }, [entries, coach.results, koreanTranslations]);
   useEffect(() => {
     const viewport = window.visualViewport;
     const update = () => {
@@ -189,6 +218,8 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
   }
   async function start() {
     if (busy.current) return; busy.current = true;
+    practice.close();
+    stopReplay();
     const attempt = ++generation.current;
     const stale = () => generation.current !== attempt;
     muteRef.current = false; setMuted(false);
@@ -232,10 +263,11 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
       const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${api}/bridge?ticket=${encodeURIComponent(data.ticket)}`);
       socket.current = ws;
       const capture = new AudioWorkletNode(ac, 'pcm24-capture');
+      captureNode.current = capture;
       const source = ac.createMediaStreamSource(mic); const gain = ac.createGain(); gain.gain.value = 0;
       source.connect(capture); capture.connect(gain); gain.connect(ac.destination);
       let ready = false;
-      capture.port.onmessage = e => { if (ready && (turnMode === 'automatic' || recording.current) && !muteRef.current && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 24000) ws.send(e.data as ArrayBuffer); };
+      capture.port.onmessage = e => { if (ready && !practice.inputPaused() && (turnMode === 'automatic' || recording.current) && !muteRef.current && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 24000) ws.send(e.data as ArrayBuffer); };
       ws.onmessage = event => {
         if (stale()) return;
         try {
@@ -252,13 +284,19 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
             if (pending && e.type === 'text.accepted') {
               setError('');
               setEntries(prev => [...prev, { id: pending.id, role: 'user', text: pending.text, time: '' }]);
+              void coach.analyze(pending.id, pending.text);
               setInput(value => value === pending.text ? '' : value);
             } else if (e.type === 'turn.text_blocked') setError('語音回合尚在處理，請稍後再傳送文字。');
           }
           if (e.type === 'turn.empty') setError('沒有收到足夠音訊，請再按「開始說話」。');
           if (e.type === 'bridge.error') { void stop(); setError(e.message); }
           if (e.type === 'avatar.speaking') { if (!portrait) setSpeaking(e.value); if (typeof e.responseLatencyMs === 'number') setLatency(e.responseLatencyMs); }
-          if (e.type === 'conversation.item.input_audio_transcription.completed') setEntries(prev => [...prev.filter(entry => entry.id !== e.item_id), { id: e.item_id, role: 'user', text: e.transcript, time: '' }]);
+          if (e.type === 'conversation.item.input_audio_transcription.completed' && typeof e.transcript === 'string' && e.transcript.trim()) {
+            const id = typeof e.item_id === 'string' ? e.item_id.slice(0, 160) : crypto.randomUUID();
+            const transcript = e.transcript.slice(0, 4000);
+            setEntries(prev => [...prev.filter(entry => entry.id !== id), { id, role: 'user', text: transcript, time: '' }]);
+            void coach.analyze(id, transcript);
+          }
           if (e.type === 'response.output_audio_transcript.delta' || e.type === 'response.output_audio_transcript.done') {
             if(e.type.endsWith('.done') && mode==='korean' && typeof e.transcript==='string')void translateEntry(e.response_id,e.transcript);
             setEntries(prev => {
@@ -267,8 +305,8 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
               return old ? prev.map(x => x.id === id ? next : x) : [...prev, next];
             });
           }
-          if (e.type === 'response.created') stopReplay();
-          if (e.type === 'input_audio_buffer.speech_started') { stopReplay(); setSpeaking(false); if (turnMode === 'automatic' && !muteRef.current) setRecordingNow(true); }
+          if (e.type === 'response.created') { practice.interrupt(); stopReplay(); }
+          if (e.type === 'input_audio_buffer.speech_started' && !practice.inputPaused()) { stopReplay(); setSpeaking(false); if (turnMode === 'automatic' && !muteRef.current) setRecordingNow(true); }
           if (e.type === 'input_audio_buffer.speech_stopped' && turnMode === 'automatic') setRecordingNow(false);
         } catch { void stop(); setError('影像音訊傳送失敗，請重新連線。'); }
       };
@@ -282,6 +320,7 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
     const ws = socket.current;
     if (!ws || ws.readyState !== WebSocket.OPEN || finishing) return;
     if (!recording.current) {
+      practice.close(); stopReplay();
       try { await context.current?.resume(); } catch { setError('麥克風暫停，請按啟用播放後再試。'); return; }
       if (socket.current !== ws || ws.readyState !== WebSocket.OPEN) return;
       ws.send(JSON.stringify({ type: 'turn.start' })); recording.current = true; recordedAt.current = Date.now();
@@ -298,6 +337,7 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
   }
   function toggleMute() {
     const value = !muteRef.current; muteRef.current = value; setMuted(value);
+    if (!value) setNotice('');
     if (turnMode === 'automatic') {
       setRecordingNow(false);
       if (socket.current?.readyState === WebSocket.OPEN) socket.current.send(JSON.stringify({ type: 'input.mute', muted: value }));
@@ -317,28 +357,52 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
     {portrait && <><div className="dh-size-controls"><button type="button" aria-pressed={motionPaused} onClick={()=>setMotionChoice(!motionPaused)}>{motionPaused ? '播放角色動畫' : '暫停角色動畫'}</button>{motionChoice !== null && <button type="button" onClick={()=>setMotionChoice(null)}>依照系統動畫設定</button>}<small role="status">{motionChoice === null && systemReducedMotion ? '系統已減少動態效果；按播放可啟用本頁動畫。' : motionPaused ? '角色動畫已暫停' : '角色動畫播放中。'}</small></div></>}
     <details className="dh-characters dh-memory"><summary>對話記憶 · {entries.length} 則</summary>
       <p className="memory-note">對話記憶：{entries.length} 則 · 保存在此瀏覽器，重新連線可接續。
-      <button onClick={async () => { if (window.confirm('清除對話記憶並結束目前對話？')) { await stop(); setEntries([]); } }}>清除對話記憶</button>
+      <button onClick={async () => { if (window.confirm('清除對話記憶並結束目前對話？已收藏的單字及例句、複習紀錄和糾錯統計會保留。')) { await stop(); setEntries([]); } }}>清除對話記憶</button>
       {memoryStorageFailed() && <span role="alert">瀏覽器儲存失敗，目前記憶僅保留到頁面關閉。</span>}</p></details>
     {anam && <>{config && !config.characters?.includes(characterId) && <p className="dh-notice">此造型尚未連結 Anam Avatar ID。請在伺服器設定 ANAM_AVATAR_MAP 後即可使用。</p>}</>}
     <div className="dh-size-controls" role="group" aria-label="人像大小"><span>視窗大小 · 完整上半身</span>{([['small', '小'], ['medium', '中'], ['large', '大']] as const).map(([size, label]) => <button key={size} type="button" aria-pressed={avatarSize === size} onClick={() => changeAvatarSize(size)}>{label}</button>)}</div>
     <main className={`dh-layout dh-size-${avatarSize}`}><section className="dh-stage" aria-label={portrait ? "動畫造型" : "數位人影片"}>
-      <div className="dh-status" role="status"><i className={active ? 'on' : ''}/>{status === 'connected' ? speaking ? anam ? 'Luna 語音回覆中' : 'Luna 正在說話' : turnMode === 'automatic' ? muted ? '麥克風已靜音' : recordingNow ? '正在聽你說話' : '自然對話 · 可以直接說話' : recordingNow ? '收音中 · 說完請按按鈕' : '已連線 · 請按開始說話' : status === 'connecting' ? '連線中' : status === 'reconnecting' ? '重新連線中' : '尚未連線'}</div>
-      <div className="dh-video-frame" style={companion ? {aspectRatio:'9 / 16'} : undefined}>{portrait && <CompanionVideo paused={motionPaused} speaking={speaking || Boolean(replaying)} getLevel={()=>pcmPlayback.current?.mouthLevel() ?? 0}/>}<video hidden={portrait} id="luna-avatar-video" ref={video} autoPlay playsInline muted={!anam} onLoadedMetadata={() => { void video.current?.play().catch(() => setPlaybackBlocked(true)); }} onPlaying={() => { setVideoReady(true); setPlaybackBlocked(false); }} />
+      <div className="dh-status" role="status"><i className={active ? 'on' : ''}/>{status === 'connected' ? practicing ? '韓語練習中 · 已暫停傳送對話音訊' : speaking ? anam ? 'Luna 語音回覆中' : 'Luna 正在說話' : turnMode === 'automatic' ? muted ? '麥克風已靜音' : recordingNow ? '正在聽你說話' : '自然對話 · 可以直接說話' : recordingNow ? '收音中 · 說完請按按鈕' : '已連線 · 請按開始說話' : status === 'connecting' ? '連線中' : status === 'reconnecting' ? '重新連線中' : '尚未連線'}</div>
+      <div className="dh-video-frame" style={companion ? {aspectRatio:'9 / 16'} : undefined}>{portrait && <CompanionVideo paused={motionPaused} speaking={speaking || Boolean(replaying || practice.playing)} getLevel={()=>pcmPlayback.current?.mouthLevel() ?? 0}/>}<video hidden={portrait} id="luna-avatar-video" ref={video} autoPlay playsInline muted={!anam} onLoadedMetadata={() => { void video.current?.play().catch(() => setPlaybackBlocked(true)); }} onPlaying={() => { setVideoReady(true); setPlaybackBlocked(false); }} />
       {!portrait && !videoReady && <div className="dh-placeholder"><span className="dh-orb">L</span><h1>今天，讓我陪你。</h1><p>{active ? '正在建立即時影像連線…' : "開始對話，和 Luna 分享你的今天。"}</p></div>}{playbackBlocked && <button className="dh-play-overlay" onClick={enablePlayback}>點一下啟用影音</button>}</div>
       <div className="dh-caption">{companion ? "Luna 動畫陪伴 · 回覆時切換說話動作（非逐字對嘴）" : portrait ? "角色逐格動畫 · 無語音對嘴" : anam ? "Luna · 每次對話最多 10 分鐘" : config?.sandbox ? 'SANDBOX · Wayne 測試角色 · 約 60 秒' : 'LUNA · AI 數位人'}{latency !== undefined && <small>伺服器語音結束 → avatar 開口事件：{latency} ms（非端到端量測）</small>}</div>
-    <footer className="dh-controls">{turnMode === 'manual' && <button className="dh-primary" disabled={status !== 'connected' || finishing} aria-pressed={recordingNow} onClick={() => { void toggleTurn(); }}>{finishing ? '送出中…' : recordingNow ? '我說完了' : '開始說話'}</button>}<button className="dh-primary" onClick={() => { if (active) void stop(); else void start(); }} disabled={!active && (!config?.configured || (anam && !config?.characters?.includes(characterId)))}>{active ? '結束對話' : '開始對話'}</button><button aria-pressed={muted} onClick={toggleMute} disabled={!active}>{muted ? '開啟麥克風' : '靜音'}</button><button disabled={status !== 'connected'} onClick={() => socket.current?.send(JSON.stringify({ type: 'interrupt' }))}>打斷 Luna</button><button aria-pressed={subtitles} onClick={() => setSubtitles(!subtitles)}>逐字稿 {subtitles ? '開' : '關'}</button><button disabled={!active} onClick={enablePlayback}>啟用播放</button></footer>
-    <p className="dh-footnote">{turnMode === 'automatic' ? '開始對話後持續收音；停頓後自動回覆，直接開口可打斷。按靜音暫停收音，按結束對話關閉麥克風。' : '按「開始說話」收音，中途可停頓；按「我說完了」才會回答。'}</p>
+    <footer className="dh-controls">{turnMode === 'manual' && <button className="dh-primary" disabled={status !== 'connected' || finishing} aria-pressed={recordingNow} onClick={() => { void toggleTurn(); }}>{finishing ? '送出中…' : recordingNow ? '我說完了' : '開始說話'}</button>}<button className="dh-primary" onClick={() => { if (active) void stop(); else void start(); }} disabled={!active && (!config?.configured || (anam && !config?.characters?.includes(characterId)))}>{active ? '結束對話' : '開始對話'}</button><button aria-pressed={muted} onClick={toggleMute} disabled={!active}>{muted ? '開啟麥克風' : '靜音'}</button><button disabled={status !== 'connected'} onClick={() => socket.current?.send(JSON.stringify({ type: 'interrupt' }))}>打斷 Luna</button><button aria-pressed={subtitles} onClick={() => { practice.close(); setSubtitles(!subtitles); }}>逐字稿 {subtitles ? '開' : '關'}</button><button disabled={!active} onClick={enablePlayback}>啟用播放</button></footer>
+    <p className="dh-footnote">{turnMode === 'automatic' ? '對話分頁在前景時持續收音，停頓後自動回覆，直接開口可打斷。按靜音暫停收音，按結束對話關閉麥克風。' : '按「開始說話」收音，中途可停頓；按「我說完了」才會回答。'}</p>
     </section><aside className="dh-panel">
-      <div className="dh-panel-head"><p className="dh-eyebrow">YOUR CONVERSATION</p><h2>與 Luna 對話</h2><label>對話模式<select value={mode} disabled={active} onChange={e => setMode(e.target.value as Mode)}>{Object.entries(modes).map(([key, title]) => <option key={key} value={key}>{title}</option>)}</select></label>
+      <div className="dh-panel-head"><p className="dh-eyebrow">YOUR CONVERSATION</p><h2>與 Luna 對話</h2><label>對話模式<select value={mode} disabled={active} onChange={e => { practice.close(); setMode(e.target.value as Mode); }}>{Object.entries(modes).map(([key, title]) => <option key={key} value={key}>{title}</option>)}</select></label>
       <label>說話方式<select aria-label="說話方式" value={turnMode} disabled={active} onChange={e => changeTurnMode(e.target.value as TurnMode)}><option value="manual">按鈕控制（我說完才回答）</option><option value="automatic">自然對話（停頓後自動回覆）</option></select><small>{active ? '結束對話後可切換說話方式。' : '自然對話會持續收音；使用耳機可減少回音誤觸。'}</small></label>
       {mode === 'business' && <label>模擬客戶角色<select value={role} disabled={active} onChange={e => setRole(e.target.value)}>{config?.roles.map(r => <option key={r}>{r}</option>)}</select><small>虛構演練，不代表真實客戶情報。</small></label>}
-      </div><div className="dh-messages" ref={messages} onScroll={e => { const el = e.currentTarget; followMessages.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80; }} aria-live="polite">{entries.length === 0 && <p className="dh-empty">支援繁體中文、한국어、English。<br/>對話記憶保存在此瀏覽器。</p>}{subtitles && entries.map(e => <article key={e.id} className={e.role}><div className="dh-entry-head"><b>{e.role === 'user' ? '你' : 'Luna'}</b>{e.role === 'assistant' && e.text.trim() && <button type="button" aria-label={replaying === e.id ? '停止重播 Luna 回覆' : '重播 Luna 回覆'} disabled={speaking || recordingNow || (Boolean(replaying) && replaying !== e.id)} onClick={() => { void replayReply(e.id, e.text); }}>{replaying === e.id ? '停止重播' : '重播語音'}</button>}</div>{mode==='korean'&&e.role==='assistant'&&koreanSentences(e.text).some(isKoreanSentence) ? <div className="dh-korean-lines">{koreanSentences(e.text).map((sentence,index)=>{const koreanIndex=koreanSentences(e.text).slice(0,index).filter(isKoreanSentence).length;const translation=koreanTranslations[e.id];return <div key={index} className="dh-korean-line"><p>{isKoreanSentence(sentence) ? <KoreanText text={sentence} /> : sentence}</p>{isKoreanSentence(sentence)&&<p className="dh-korean-translation" lang="zh-Hant">{translation?.text===e.text ? translation.loading ? '翻譯中…' : translation.items?.[koreanIndex]||'翻譯暫時無法載入' : '翻譯中…'}</p>}</div>;})}</div> : <p>{isKoreanSentence(e.text) ? <KoreanText text={e.text} /> : e.text}</p>}</article>)}</div>
+        <CoachSwitch automatic={coach.automatic} toggle={coach.toggle} />
+      </div>
+      <div className="dh-messages" ref={messages} onScroll={e => {
+        const el = e.currentTarget;
+        followMessages.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80;
+      }} aria-live="polite">
+        {entries.length === 0 && <p className="dh-empty">支援繁體中文、한국어、English。<br/>對話記憶保存在此瀏覽器。</p>}
+        {subtitles && entries.map(e => <article key={e.id} className={e.role}>
+          <div className="dh-entry-head">
+            <b>{e.role === 'user' ? '你' : 'Luna'}</b>
+            {e.role === 'assistant' && e.text.trim() && <button type="button"
+              aria-label={replaying === e.id ? '停止重播 Luna 回覆' : '重播 Luna 回覆'}
+              disabled={speaking || recordingNow || practicing || (Boolean(replaying) && replaying !== e.id)}
+              onClick={() => { void replayReply(e.id, e.text); }}>
+              {replaying === e.id ? '停止重播' : '重播語音'}
+            </button>}
+          </div>
+          <KoreanLines id={e.id} text={e.text} practice={practice}
+            translate={mode === 'korean' && e.role === 'assistant'} translation={koreanTranslations[e.id]} />
+          {e.role === 'user' && isKoreanSentence(e.text) && <Correction id={e.id} text={e.text}
+            practice={practice} result={coach.results.get(e.id)}
+            onAnalyze={() => { void coach.analyze(e.id, e.text, true); }} />}
+        </article>)}
+      </div>
       <form onSubmit={e => { e.preventDefault(); text(); }}><input aria-label="文字訊息" maxLength={4000} enterKeyHint="send" autoComplete="off" value={input} onChange={e => setInput(e.target.value)} placeholder="想跟我說什麼…" disabled={status !== 'connected'}/><button disabled={status !== 'connected' || textSending || (turnMode === 'automatic' && recordingNow) || !input.trim()}>{textSending ? '傳送中…' : '傳送'}</button></form>
     </aside></main>
-    <VocabularySection />
+    <PracticeDialog practice={practice} connected={active} />
+    <VocabularySection progress={coach.progress} reset={coach.reset} storageError={coach.storageError} />
     {!config?.configured && config && <p className="dh-notice">即時人像尚未完成連線設定。{anam && "請在 Render 設定 ANAM_API_KEY，並將 Eric's agent 的 Avatar ID 填入 ANAM_AVATAR_ID。"}</p>}
     {notice && <p className="dh-notice" role="status">{notice}</p>}
     {error && <p className="dh-error" role="alert">{error}</p>}
-    <p className="dh-footnote">Luna 是 AI。沒有啟用錄音錄影；供應商資料處理政策另行適用。</p>
+    <p className="dh-footnote">Luna 是 AI。跟讀錄音僅在你點選時開始，關閉跟讀即捨棄。即時對話與 AI 分析適用供應商的資料處理政策。</p>
   </div>;
 }

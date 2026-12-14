@@ -1,6 +1,16 @@
 class PCM24Capture extends AudioWorkletProcessor {
-  constructor() { super(); this.buffer = []; this.position = 0; this.last = 0; }
+  constructor() {
+    super();
+    this.buffer = []; this.position = 0; this.last = 0;
+    this.paused = false;
+    this.port.onmessage = ({data}) => {
+      // Never mix samples from the practice window into a later live frame.
+      this.paused = data.paused;
+      this.buffer = []; this.position = 0; this.last = 0;
+    };
+  }
   process(inputs) {
+    if (this.paused) return true;
     const channel = inputs[0]?.[0]; if (!channel) return true;
     // Fractional linear resampling into the provider's 24kHz mono PCM16 format.
     const step = sampleRate / 24000;
