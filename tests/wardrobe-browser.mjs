@@ -4,21 +4,45 @@ const browser=await chromium.launch({headless:true,args:['--no-sandbox'],...(pro
 try {
  const context=await browser.newContext({viewport:{width:1440,height:1000}});
  const page=await context.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ const providerCalls = new Set();
+ page.on('request', request => {
+  const path = new URL(request.url()).pathname;
+  if (/^\/api\/(anam|avatar|portrait)\//.test(path)) providerCalls.add(path);
+ });
+ // OpenAI voice is available, but no Anam API key or avatar is configured.
+ await page.route('**/api/portrait/status', route => route.fulfill({json:{configured:true,roles:['Startup CTO']}}));
+ await page.route('https://fonts.googleapis.com/**', route => route.fulfill({contentType:'text/css',body:''}));
  await page.goto('http://localhost:18788/login');
  await page.getByLabel('帳號').fill('luna');await page.getByLabel('密碼').fill('local-ui-test');
  await Promise.all([page.waitForURL('http://localhost:18788/'),page.getByRole('button',{name:'登入',exact:true}).click()]);
  await page.evaluate(()=>localStorage.setItem('luna.appearance.v1','19-evening'));
- for (const route of ['/anam','/companion','/portraits']) {
-  await page.goto('http://localhost:18788'+route);
+ // Test the login redirect itself before visiting the bookmarked URLs.
+ for (const route of ['/','/companion','/anam','/digital','/portraits']) {
+  const companion = route === '/' || route === '/companion';
+  if(route !== '/') await page.goto('http://localhost:18788'+route);
   if(route==='/portraits')await page.waitForURL('**/anam');
   await page.getByRole('link',{name:'Anam 動態人像'}).waitFor();
-  assert.equal(await page.locator('.dh-mode-nav a').count(),2);
+  assert.deepEqual(await page.locator('.dh-mode-nav a').allTextContents(), ['Luna B 動畫陪伴', 'Anam 動態人像']);
+  assert.equal(await page.locator('.dh-mode-nav a[aria-current="page"]').getAttribute('href'), companion ? '/companion' : '/anam');
+  assert.equal(await page.locator('.companion-video').count(), Number(companion));
+  assert.match(await page.locator('.dh-caption').innerText(), /OpenAI 合成語音/);
+  const fallback = page.getByRole('link', {name:'改用 Luna B'});
+  if (companion) {
+   await page.locator('button:enabled').filter({hasText:/^開始對話$/}).waitFor();
+   assert.equal(await fallback.count(), 0);
+  } else {
+   await fallback.waitFor();
+   assert.equal(await fallback.getAttribute('href'), '/companion');
+   assert(await page.getByRole('button', {name:'開始對話',exact:true}).isDisabled());
+  }
   assert.equal(await page.getByRole('link',{name:'Luna 動畫原型'}).count(),0);
   assert.equal(await page.locator('.character-picker,.wardrobe-picker,.wardrobe-portrait').count(),0);
   assert.equal(await page.getByRole('link',{name:'20 款動畫造型'}).count(),0);
   await page.setViewportSize({width:390,height:844});
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  await page.screenshot({path:'artifacts/clean-'+route.slice(1)+'-mobile.png',fullPage:true});
+  await page.screenshot({path:'artifacts/clean-'+(route.slice(1)||'home')+'-mobile.png',fullPage:true});
+  assert.deepEqual([...providerCalls], [companion ? '/api/portrait/status' : '/api/anam/status'], route);
+  providerCalls.clear();
   await page.setViewportSize({width:1440,height:1000});
  }
  await page.route('**/api/korean/translations',async route=>{
@@ -57,5 +81,5 @@ try {
  assert.equal(await page.getByRole('button',{name:'오늘，查詢單字'}).count(),1);
  assert.equal(await page.getByLabel('模擬客戶角色').locator('option').count(),7);
  assert.deepEqual(errors,[]);
- console.log('PASS: only Anam and companion navigation, no wardrobe sections, retired URL fallback and mobile layout');
+ console.log('PASS: Luna B by default without Anam, optional Anam routes and fallback, retired URL redirect and mobile layout');
 } finally {await browser.close();}

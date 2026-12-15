@@ -9,6 +9,11 @@ test('HTTP auth, origin guard, validation, missing provider and legacy routes', 
   const base = 'http://localhost:18787';
   const auth = { Authorization: 'Basic ' + Buffer.from('luna:local-test-password').toString('base64') };
   let res = await fetch(base + '/api/health'); assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {ok:true, configured:true, aiProvider:'openai', speechProvider:'openai'});
+  const portrait = await (await fetch(base + '/api/portrait/status', { headers:auth })).json();
+  assert.equal(portrait.configured, true);
+  assert.equal(portrait.speechProvider, 'openai');
+  assert(!JSON.stringify(portrait).includes('test-only-never-sent'));
   for (const path of ['/api/avatar/status','/api/anam/status','/api/portrait/status']) assert.equal((await fetch(base + path)).status,401);
   res = await fetch(base + '/api/avatar/status', { headers: auth }); assert.equal(res.status, 200);
   const config = await res.json(); assert.equal(config.configured, false); assert.equal(config.sandbox, true); assert.equal(config.roles.length, 7);
@@ -43,4 +48,40 @@ test('HTTP auth, origin guard, validation, missing provider and legacy routes', 
   assert.equal(res.status,401); assert.equal(res.headers.get('www-authenticate'),null);
   for (let i=0;i<20;i++) await fetch(base + '/api/avatar/status');
   assert.equal((await fetch(base + '/api/avatar/status')).status,429);
+});
+
+test('retired key alone cannot activate any AI or replay route', async t => {
+  const base = 'http://127.0.0.1:18786';
+  const child = spawn(process.execPath, ['server/index.mjs'], {
+    env: {
+      PATH: process.env.PATH, PORT: '18786', APP_PASSWORD: 'test-pass', APP_ORIGIN: base,
+      XAI_API_KEY: 'retired-test-only', AI_PROVIDER: 'xai', CHAT_PROVIDER: 'xai', CHAT_OUTPUT: 'xai-tts',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => child.kill('SIGTERM'));
+  await Promise.race([once(child.stdout, 'data'), new Promise((_, reject) => setTimeout(() => reject(Error('startup timeout')), 5000).unref())]);
+  assert.deepEqual(await (await fetch(base + '/api/health')).json(), {
+    ok: true, configured: false, aiProvider: 'openai', speechProvider: 'openai',
+  });
+  const auth = 'Basic ' + Buffer.from('luna:test-pass').toString('base64');
+  const routes = [
+    ['/api/session', 'v=0'],
+    ['/api/portrait/sessions', { mode: 'korean' }],
+    ['/api/anam/sessions', { mode: 'business' }],
+    ['/api/avatar/sessions', { mode: 'companion' }],
+    ['/api/replay-tts', { text: '안녕하세요.' }],
+    ['/api/korean/coach', { text: '안녕하세요.', mode: 'companion' }],
+    ['/api/korean/word', { word: '오늘', context: '오늘 만나요.' }],
+    ['/api/korean/translations', { sentences: ['오늘 만나요.'] }],
+  ];
+  for (const [path, value] of routes) {
+    const isSdp = typeof value === 'string';
+    const response = await fetch(base + path, {
+      method: 'POST', body: isSdp ? value : JSON.stringify(value),
+      headers: { Authorization: auth, Origin: base, 'Content-Type': isSdp ? 'application/sdp' : 'application/json' },
+    });
+    assert.equal(response.status, 503, path);
+    assert(!(await response.text()).includes('retired-test-only'));
+  }
 });

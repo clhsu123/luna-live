@@ -1,4 +1,5 @@
 import express from 'express';
+import { openaiKey } from './openai-config.mjs';
 import { isKoreanSentence } from '../shared/korean-sentences.mjs';
 import { labels } from '../shared/coach-progress.mjs';
 
@@ -50,8 +51,8 @@ function wordResult(data) {
 }
 
 async function requestKorean(res, { task, prompt, input, parse, timeout = 20_000, maxTokens }) {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key || key.includes('REPLACE_ME')) return res.status(503).json({ error: `${task}_unavailable` });
+  const key = openaiKey();
+  if (!key) return res.status(503).json({ error: `${task}_unavailable` });
   const controller = new AbortController();
   res.once('close', () => controller.abort());
   try {

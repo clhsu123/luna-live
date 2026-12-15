@@ -1,4 +1,4 @@
-// xAI replay returns raw 24 kHz, mono, little-endian PCM16. A WAV container
+// OpenAI speech replay returns raw 24 kHz, mono, little-endian PCM16. A WAV container
 // lets the browser change playback speed without lowering the speaker's pitch.
 export function pcmWav(encoded) {
   const raw = atob(encoded);

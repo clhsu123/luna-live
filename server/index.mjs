@@ -1,4 +1,5 @@
 import { voiceProvider } from './voice-provider.mjs';
+import { OPENAI_VOICE } from './openai-config.mjs';
 import { createHash } from 'node:crypto';
 import { companionPrompt, koreanPrompt, businessPrompt } from '../shared/companion-prompt.mjs';
 import { createServer } from 'node:http';
@@ -15,18 +16,19 @@ const server = createServer(app);
 app.disable('x-powered-by');
 const port = Number(process.env.PORT || 8787);
 const modes = { companion: companionPrompt, korean: koreanPrompt, business: businessPrompt };
+const voice = voiceProvider();
 const cache = new Map();
 setInterval(() => {
   const cutoff = Date.now() - 60_000;
   for (const [ip, history] of cache) if (!history.some(t => t > cutoff)) cache.delete(ip);
 }, 60_000).unref();
 app.use((_req,res,next)=>{res.set('Cache-Control','no-store');res.set('X-Content-Type-Options','nosniff');next();});
-app.get('/api/health', (_req,res)=>res.json({ok:true,configured:voiceProvider().configured, aiProvider:voiceProvider().name}));
+app.get('/api/health', (_req,res)=>res.json({ok:true,configured:voice.configured, aiProvider:voice.name, speechProvider:voice.name}));
 installAuth(app);
 installKoreanTranslation(app);
 installReplayTts(app);
 app.post('/api/session', express.text({type:['application/sdp','text/plain'],limit:'64kb'}), async(req,res)=>{
-  if (!process.env.OPENAI_API_KEY || process.env.OPENAI_API_KEY.includes('REPLACE_ME')) return res.status(503).send('請先在 .env 設定 OPENAI_API_KEY。');
+  if (!voice.configured) return res.status(503).send('請先在 .env 設定 OPENAI_API_KEY。');
   const mode = typeof req.query.mode === 'string' && Object.hasOwn(modes,req.query.mode) ? req.query.mode : 'companion';
   if(typeof req.body !== 'string' || !req.body.startsWith('v=')) return res.status(400).send('Invalid SDP offer.');
   // Local MVP: basic per-IP session throttle. Put proper authentication/rate limiting in front before public deployment.
@@ -37,15 +39,15 @@ app.post('/api/session', express.text({type:['application/sdp','text/plain'],lim
   const form = new FormData();
   form.set('sdp',req.body);
   form.set('session',JSON.stringify({
-    type:'realtime', model:process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-2.1-mini',
+    type:'realtime', model:voice.model,
     instructions:modes[mode],
     output_modalities:['audio'],
-    audio:{input:{transcription:{model:'gpt-4o-mini-transcribe'},turn_detection:null},output:{voice:'marin'}}
+    audio:{input:{transcription:{model:'gpt-4o-mini-transcribe'},turn_detection:null},output:{voice:OPENAI_VOICE}}
   }));
   const userHash=createHash('sha256').update(ip).digest('hex');
   try {
     const upstream=await fetch('https://api.openai.com/v1/realtime/calls',{
-      method:'POST',headers:{Authorization:`Bearer ${process.env.OPENAI_API_KEY}`,'OpenAI-Safety-Identifier':userHash},body:form,signal:AbortSignal.timeout(25000)
+      method:'POST',headers:{Authorization:`Bearer ${voice.apiKey}`,'OpenAI-Safety-Identifier':userHash},body:form,signal:AbortSignal.timeout(25000)
     });
     const body=await upstream.text();
     res.status(upstream.status).type(upstream.ok?'application/sdp':'text/plain').send(upstream.ok?body:`OpenAI connection failed (${upstream.status}). Please retry or check the provider configuration.`);

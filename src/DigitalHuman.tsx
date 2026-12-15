@@ -1,6 +1,6 @@
-import { createClient, AnamEvent } from '@anam-ai/js-sdk';
+import type { createClient } from '@anam-ai/js-sdk';
 import { useEffect, useRef, useState } from 'react';
-import { Room, RoomEvent, Track } from 'livekit-client';
+import type { Room } from 'livekit-client';
 import './digital.css';
 import './characters.css';
 import { CompanionVideo } from './CompanionVideo';
@@ -233,17 +233,22 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
       if (stale()) { mic.getTracks().forEach(t => t.stop()); return; } media.current = mic;
       await resumed; if (stale()) return;
       await ac.audioWorklet.addModule('/pcm-worklet.js'); if (stale()) return;
+      // Load an optional video client before creating a billable session.
+      const anamSdk = anam ? await import('@anam-ai/js-sdk') : null;
+      if (stale()) return;
       const data = await request<Session>(`${api}/sessions`, { mode, role, turnMode, character: characterId, history: normalizeHistory(getMemory(), 40, 16000) });
       if (stale()) { await request(`${api}/sessions/${data.id}/stop`, {}); return; }
       session.current = data.id;
-      if (anam) {
+      if (anamSdk) {
         if (!data.sessionToken) throw Error('Anam 未回傳連線憑證。');
-        const client = createClient(data.sessionToken, { disableInputAudio: true }); anamClient.current = client;
-        client.addListener(AnamEvent.CONNECTION_CLOSED, () => { if (!stale()) { void stop(); setError('Anam 影像連線已結束，請重新開始。'); } });
+        const client = anamSdk.createClient(data.sessionToken, { disableInputAudio: true }); anamClient.current = client;
+        client.addListener(anamSdk.AnamEvent.CONNECTION_CLOSED, () => { if (!stale()) { void stop(); setError('Anam 影像連線已結束，請重新開始。'); } });
         await client.streamToVideoElement('luna-avatar-video');
         if (stale()) { await client.stopStreaming(); return; }
         anamAudio.current = client.createAgentAudioInputStream({ encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 });
       } else if (!portrait) {
+      const { Room, RoomEvent, Track } = await import('livekit-client');
+      if (stale()) return;
       const rtc = new Room(); room.current = rtc;
       rtc.on(RoomEvent.TrackSubscribed, track => {
         if (stale()) return;
@@ -351,22 +356,28 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
     socket.current.send(JSON.stringify({ type: 'text', client_id: pending.id, text: pending.text }));
   }
   const active = status !== 'idle';
+  const anamUnavailable = anam && (config ? !config.configured || !config.characters?.includes(characterId) : !!error);
   return <div className={`dh-app${keyboardOpen ? ' dh-keyboard-open' : ''}`}>
     <header className="dh-header"><a href="/">LUNA<span>LIVE</span></a><span>即時 AI 對話</span><span>你的 AI 女友 · 25+</span></header>
-    <nav className="dh-mode-nav" aria-label="人像模式"><a href="/anam" aria-current={!portrait ? 'page' : undefined}>Anam 動態人像</a><a href="/companion" aria-current={companion ? 'page' : undefined}>Luna B 動畫陪伴</a></nav>
+    <nav className="dh-mode-nav" aria-label="人像模式">
+      <a href="/companion" aria-current={companion ? 'page' : undefined}>Luna B 動畫陪伴</a>
+      <a href="/anam" aria-current={anam ? 'page' : undefined}>Anam 動態人像</a>
+    </nav>
     {portrait && <><div className="dh-size-controls"><button type="button" aria-pressed={motionPaused} onClick={()=>setMotionChoice(!motionPaused)}>{motionPaused ? '播放角色動畫' : '暫停角色動畫'}</button>{motionChoice !== null && <button type="button" onClick={()=>setMotionChoice(null)}>依照系統動畫設定</button>}<small role="status">{motionChoice === null && systemReducedMotion ? '系統已減少動態效果；按播放可啟用本頁動畫。' : motionPaused ? '角色動畫已暫停' : '角色動畫播放中。'}</small></div></>}
     <details className="dh-characters dh-memory"><summary>對話記憶 · {entries.length} 則</summary>
       <p className="memory-note">對話記憶：{entries.length} 則 · 保存在此瀏覽器，重新連線可接續。
       <button onClick={async () => { if (window.confirm('清除對話記憶並結束目前對話？已收藏的單字及例句、複習紀錄和糾錯統計會保留。')) { await stop(); setEntries([]); } }}>清除對話記憶</button>
       {memoryStorageFailed() && <span role="alert">瀏覽器儲存失敗，目前記憶僅保留到頁面關閉。</span>}</p></details>
-    {anam && <>{config && !config.characters?.includes(characterId) && <p className="dh-notice">此造型尚未連結 Anam Avatar ID。請在伺服器設定 ANAM_AVATAR_MAP 後即可使用。</p>}</>}
+    {anamUnavailable && <p className="dh-notice" role="status">
+      Anam 動態人像暫時無法使用。<a href="/companion" style={{ color: 'inherit' }}>改用 Luna B</a>，以動畫搭配 OpenAI 語音繼續對話。
+    </p>}
     <div className="dh-size-controls" role="group" aria-label="人像大小"><span>視窗大小 · 完整上半身</span>{([['small', '小'], ['medium', '中'], ['large', '大']] as const).map(([size, label]) => <button key={size} type="button" aria-pressed={avatarSize === size} onClick={() => changeAvatarSize(size)}>{label}</button>)}</div>
     <main className={`dh-layout dh-size-${avatarSize}`}><section className="dh-stage" aria-label={portrait ? "動畫造型" : "數位人影片"}>
       <div className="dh-status" role="status"><i className={active ? 'on' : ''}/>{status === 'connected' ? practicing ? '韓語練習中 · 已暫停傳送對話音訊' : speaking ? anam ? 'Luna 語音回覆中' : 'Luna 正在說話' : turnMode === 'automatic' ? muted ? '麥克風已靜音' : recordingNow ? '正在聽你說話' : '自然對話 · 可以直接說話' : recordingNow ? '收音中 · 說完請按按鈕' : '已連線 · 請按開始說話' : status === 'connecting' ? '連線中' : status === 'reconnecting' ? '重新連線中' : '尚未連線'}</div>
       <div className="dh-video-frame" style={companion ? {aspectRatio:'9 / 16'} : undefined}>{portrait && <CompanionVideo paused={motionPaused} speaking={speaking || Boolean(replaying || practice.playing)} getLevel={()=>pcmPlayback.current?.mouthLevel() ?? 0}/>}<video hidden={portrait} id="luna-avatar-video" ref={video} autoPlay playsInline muted={!anam} onLoadedMetadata={() => { void video.current?.play().catch(() => setPlaybackBlocked(true)); }} onPlaying={() => { setVideoReady(true); setPlaybackBlocked(false); }} />
       {!portrait && !videoReady && <div className="dh-placeholder"><span className="dh-orb">L</span><h1>今天，讓我陪你。</h1><p>{active ? '正在建立即時影像連線…' : "開始對話，和 Luna 分享你的今天。"}</p></div>}{playbackBlocked && <button className="dh-play-overlay" onClick={enablePlayback}>點一下啟用影音</button>}</div>
-      <div className="dh-caption">{companion ? "Luna 動畫陪伴 · 回覆時切換說話動作（非逐字對嘴）" : portrait ? "角色逐格動畫 · 無語音對嘴" : anam ? "Luna · 每次對話最多 10 分鐘" : config?.sandbox ? 'SANDBOX · Wayne 測試角色 · 約 60 秒' : 'LUNA · AI 數位人'}{latency !== undefined && <small>伺服器語音結束 → avatar 開口事件：{latency} ms（非端到端量測）</small>}</div>
-    <footer className="dh-controls">{turnMode === 'manual' && <button className="dh-primary" disabled={status !== 'connected' || finishing} aria-pressed={recordingNow} onClick={() => { void toggleTurn(); }}>{finishing ? '送出中…' : recordingNow ? '我說完了' : '開始說話'}</button>}<button className="dh-primary" onClick={() => { if (active) void stop(); else void start(); }} disabled={!active && (!config?.configured || (anam && !config?.characters?.includes(characterId)))}>{active ? '結束對話' : '開始對話'}</button><button aria-pressed={muted} onClick={toggleMute} disabled={!active}>{muted ? '開啟麥克風' : '靜音'}</button><button disabled={status !== 'connected'} onClick={() => socket.current?.send(JSON.stringify({ type: 'interrupt' }))}>打斷 Luna</button><button aria-pressed={subtitles} onClick={() => { practice.close(); setSubtitles(!subtitles); }}>逐字稿 {subtitles ? '開' : '關'}</button><button disabled={!active} onClick={enablePlayback}>啟用播放</button></footer>
+      <div className="dh-caption">{companion ? "Luna B 動畫陪伴 · OpenAI 合成語音 · 回覆時切換說話動作（非逐字對嘴）" : portrait ? "角色逐格動畫 · 無語音對嘴" : anam ? "Anam 即時影像 · OpenAI 合成語音 · 每次對話最多 10 分鐘" : config?.sandbox ? 'SANDBOX · Wayne 測試角色 · 約 60 秒' : 'LUNA · AI 數位人'}{latency !== undefined && <small>伺服器語音結束 → avatar 開口事件：{latency} ms（非端到端量測）</small>}</div>
+    <footer className="dh-controls">{turnMode === 'manual' && <button className="dh-primary" disabled={status !== 'connected' || finishing} aria-pressed={recordingNow} onClick={() => { void toggleTurn(); }}>{finishing ? '送出中…' : recordingNow ? '我說完了' : '開始說話'}</button>}<button className="dh-primary" onClick={() => { if (active) void stop(); else void start(); }} disabled={!active && (!config?.configured || anamUnavailable)}>{active ? '結束對話' : '開始對話'}</button><button aria-pressed={muted} onClick={toggleMute} disabled={!active}>{muted ? '開啟麥克風' : '靜音'}</button><button disabled={status !== 'connected'} onClick={() => socket.current?.send(JSON.stringify({ type: 'interrupt' }))}>打斷 Luna</button><button aria-pressed={subtitles} onClick={() => { practice.close(); setSubtitles(!subtitles); }}>逐字稿 {subtitles ? '開' : '關'}</button><button disabled={!active} onClick={enablePlayback}>啟用播放</button></footer>
     <p className="dh-footnote">{turnMode === 'automatic' ? '對話分頁在前景時持續收音，停頓後自動回覆，直接開口可打斷。按靜音暫停收音，按結束對話關閉麥克風。' : '按「開始說話」收音，中途可停頓；按「我說完了」才會回答。'}</p>
     </section><aside className="dh-panel">
       <div className="dh-panel-head"><p className="dh-eyebrow">YOUR CONVERSATION</p><h2>與 Luna 對話</h2><label>對話模式<select value={mode} disabled={active} onChange={e => { practice.close(); setMode(e.target.value as Mode); }}>{Object.entries(modes).map(([key, title]) => <option key={key} value={key}>{title}</option>)}</select></label>
@@ -400,7 +411,7 @@ export default function DigitalHuman({ anam = false, portrait = false, companion
     </aside></main>
     <PracticeDialog practice={practice} connected={active} />
     <VocabularySection progress={coach.progress} reset={coach.reset} storageError={coach.storageError} />
-    {!config?.configured && config && <p className="dh-notice">即時人像尚未完成連線設定。{anam && "請在 Render 設定 ANAM_API_KEY，並將 Eric's agent 的 Avatar ID 填入 ANAM_AVATAR_ID。"}</p>}
+    {!anam && config && !config.configured && <p className="dh-notice">即時語音尚未完成連線設定，請聯絡管理員。</p>}
     {notice && <p className="dh-notice" role="status">{notice}</p>}
     {error && <p className="dh-error" role="alert">{error}</p>}
     <p className="dh-footnote">Luna 是 AI。跟讀錄音僅在你點選時開始，關閉跟讀即捨棄。即時對話與 AI 分析適用供應商的資料處理政策。</p>

@@ -4,7 +4,6 @@ import { companionPrompt, koreanPrompt, businessPrompt } from '../shared/compani
 import { AnamProvider, AnamRelay, anamAvatars } from './anam-provider.mjs';
 import { normalizeHistory, replayEvents } from '../shared/memory.mjs';
 import { AudioBatcher } from './audio-batcher.mjs';
-import { synthesizeWithXai } from './xai-tts.mjs';
 import { bridgeFailure } from './bridge-failure.mjs';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -12,7 +11,7 @@ import express from 'express';
 import { AvatarSessions, LiveAvatarProvider, ProviderError } from './avatar-provider.mjs';
 const instructions = { companion: companionPrompt, korean: koreanPrompt, business: businessPrompt };
 const roles = ['Startup CTO', 'SoC architect', 'ASIC design manager', 'CPU IP purchasing manager', 'Edge AI accelerator company', 'Touch IC manufacturer', 'Automotive semiconductor customer'];
-export function installDigitalHuman(app, server, { anam = false, portrait = false, providerOverride, synthesize = synthesizeWithXai, aiSocketFactory = (url, options) => new WebSocket(url, options) } = {}) {
+export function installDigitalHuman(app, server, { anam = false, portrait = false, providerOverride, aiSocketFactory = (url, options) => new WebSocket(url, options) } = {}) {
   const voice = voiceProvider();
   const relay = anam || portrait;
   const prefix = portrait ? '/api/portrait' : anam ? '/api/anam' : '/api/avatar';
@@ -36,8 +35,7 @@ export function installDigitalHuman(app, server, { anam = false, portrait = fals
   const safeError = (res, error) => res.status(error instanceof ProviderError ? error.status : 502).json({ error: error instanceof ProviderError ? error.code : 'digital_human_unavailable' });
   app.get(`${prefix}/status`, (req, res) => {
     owner(req, res);
-    const speechConfigured = !voice.xaiTts || voice.xaiTtsConfigured;
-    res.json({ characters: anam ? Object.keys(anamAvatars()) : [], aiProvider: voice.name, speechProvider: voice.xaiTts ? 'xai-tts' : voice.name, configured: Boolean(origin && voice.configured && speechConfigured && (portrait || (anam ? process.env.ANAM_API_KEY && Object.keys(anamAvatars()).length : process.env.LIVEAVATAR_API_KEY && (sandbox || process.env.LIVEAVATAR_AVATAR_ID)))), sandbox, paidEnabled: process.env.ALLOW_PAID_AVATAR === 'true', gestures: [], roles });
+    res.json({ characters: anam ? Object.keys(anamAvatars()) : [], aiProvider: voice.name, speechProvider: voice.name, configured: Boolean(origin && voice.configured && (portrait || (anam ? process.env.ANAM_API_KEY && Object.keys(anamAvatars()).length : process.env.LIVEAVATAR_API_KEY && (sandbox || process.env.LIVEAVATAR_AVATAR_ID)))), sandbox, paidEnabled: process.env.ALLOW_PAID_AVATAR === 'true', gestures: [], roles });
   });
   app.post(`${prefix}/sessions`, csrf, json, async (req, res) => {
     const { mode, role, character, history = [], turnMode = 'manual' } = req.body || {};
@@ -45,7 +43,6 @@ export function installDigitalHuman(app, server, { anam = false, portrait = fals
     if (!Array.isArray(history) || history.length > 100 || history.some(e => !e || !['user', 'assistant'].includes(e.role) || typeof e.text !== 'string' || e.text.length > 4000)) return res.status(400).json({ error: 'invalid_history' });
     if (!Object.hasOwn(instructions, mode) || (role !== undefined && !roles.includes(role))) return res.status(400).json({ error: 'invalid_mode_or_role' });
     if (!voice.configured) return res.status(503).json({ error: `${voice.name}_not_configured` });
-    if (voice.xaiTts && !voice.xaiTtsConfigured) return res.status(503).json({ error: 'xai_tts_not_configured' });
     const user = owner(req, res);
     try {
       const session = await sessions.create(user, character);
@@ -78,11 +75,11 @@ export function installDigitalHuman(app, server, { anam = false, portrait = fals
     let microphoneMuted = false; let awaitingVadResponse = false; let vadSpeechItem;
     let record;
     try { record = sessions.get(ticket.user, ticket.id); } catch { client.close(1008); return; }
-    let ai; let avatar; let done = false; let ready = false; let responseId; let itemId; let utterance; let speakingAt; let speechStoppedAt; let generatedMs = 0; let active = false; let listening = false; let inputBytes = 0; let responseText = ''; let speechGeneration = 0; let speechController;
+    let ai; let avatar; let done = false; let ready = false; let responseId; let itemId; let utterance; let speakingAt; let speechStoppedAt; let generatedMs = 0; let active = false; let listening = false; let inputBytes = 0; let audioEnded = false;
     const tell = data => { if (portrait && data.type.startsWith('anam.')) data = { ...data, type: data.type.replace('anam.', 'portrait.') }; if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(data)); };
     const send = (ws, data) => { if (ws?.readyState === WebSocket.OPEN && ws.bufferedAmount < 1_000_000) ws.send(JSON.stringify(data)); else throw Error('transport_backpressure'); };
     const cleanup = () => {
-      if (done) return; done = true; speechGeneration++; speechController?.abort(); batch.clear(); clearInterval(heartbeat); clearTimeout(startup); bridges.delete(ticket.id);
+      if (done) return; done = true; batch.clear(); clearInterval(heartbeat); clearTimeout(startup); bridges.delete(ticket.id);
       ai?.close(); avatar?.close(); client.close(); void sessions.stop(ticket.user, ticket.id).catch(() => {});
     };
     const fail = (stage = 'bridge', error) => {
@@ -93,43 +90,22 @@ export function installDigitalHuman(app, server, { anam = false, portrait = fals
     };
     const batch = relay ? { append: audio => send(avatar, { type: 'agent.speak', event_id: utterance, audio }), clear() {}, flush() {} } : new AudioBatcher(audio => send(avatar, { type: 'agent.speak', event_id: utterance, audio }), { onError: fail });
     const interrupt = (cancelResponse = true) => {
-      speechGeneration++; speechController?.abort(); speechController = undefined; responseText = '';
       batch.clear();
       if (active && cancelResponse) send(ai, { type: 'response.cancel', response_id: responseId });
       // Clear browser/provider queues even if the relay's estimate already ended.
       if (relay || utterance) send(avatar, { type: 'agent.interrupt', event_id: randomUUID() });
       if (utterance) {
         // Conservative elapsed playback estimate; provider has no sample-accurate playhead.
-        if (itemId) send(ai, { type: 'conversation.item.truncate', item_id: itemId, content_index: 0, audio_end_ms: Math.min(generatedMs, speakingAt ? Math.max(0, Date.now() - speakingAt) : 0) });
+        if (itemId) send(ai, { type: 'conversation.item.truncate', item_id: itemId, content_index: 0, audio_end_ms: Math.min(Math.floor(generatedMs), speakingAt ? Math.max(0, Date.now() - speakingAt) : 0) });
       }
       responseId = undefined; utterance = undefined; speakingAt = undefined; active = false;
     };
-    const speakWithXai = async text => {
-      const generation = ++speechGeneration;
-      const controller = new AbortController();
-      speechController = controller;
-      let result;
-      try { result = await synthesize(text, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45000)]) }); }
-      catch (error) { if (done || generation !== speechGeneration) return; throw error; }
-      if (done || generation !== speechGeneration) return;
-      const bytes = Buffer.from(result.audio, 'base64');
-      if (!bytes.length || bytes.length % 2) throw Error('invalid_xai_pcm');
-      utterance = randomUUID(); itemId = undefined; generatedMs = bytes.length / 48; speakingAt = Date.now();
-      tell({ type: 'avatar.speaking', value: true, responseLatencyMs: speechStoppedAt ? Date.now() - speechStoppedAt : null });
-      // Keep individual frames bounded for WebSocket and Anam's audio input.
-      const frameBytes = 12_000;
-      for (let offset = 0; offset < bytes.length; offset += frameBytes) {
-        if (done || generation !== speechGeneration) return;
-        const frame = bytes.subarray(offset, Math.min(offset + frameBytes, bytes.length));
-        if (relay) send(avatar, { type: 'agent.speak', event_id: utterance, audio: frame.toString('base64') });
-        else batch.append(frame.toString('base64'));
-        // Pace buffered REST audio at its 24 kHz playback rate so avatar lip
-        // sync sees a real-time stream instead of one instantaneous burst.
-        await new Promise(resolve => setTimeout(resolve, frame.length / 48));
-      }
-      if (done || generation !== speechGeneration) return;
-      batch.flush(); send(avatar, { type: 'agent.speak_end', event_id: utterance }); speechController = undefined;
-    };
+    function finishAudio() {
+      if (!utterance || audioEnded) return;
+      audioEnded = true;
+      batch.flush();
+      send(avatar, { type: 'agent.speak_end', event_id: utterance });
+    }
     const startup = setTimeout(() => fail('startup'), 25_000);
     const heartbeat = setInterval(() => {
       try {
@@ -167,26 +143,44 @@ export function installDigitalHuman(app, server, { anam = false, portrait = fals
                 }
                 listening = false; speechStoppedAt = Date.now();
               }
-              if (e.type === 'response.created') { awaitingVadResponse = false; if (e.response.id === responseId) return; interrupt(false); responseId = e.response.id; responseText = ''; active = true; generatedMs = 0; itemId = undefined; utterance = undefined; speakingAt = undefined; }
-              if (voice.xaiTts && ['response.text.delta', 'response.output_text.delta'].includes(e.type) && e.response_id === responseId) {
-                responseText += e.delta || '';
-                tell({ ...e, type: 'response.output_audio_transcript.delta' });
+              if (e.type === 'response.created') {
+                if (e.response.id === responseId) return;
+                awaitingVadResponse = false;
+                interrupt(false);
+                responseId = e.response.id;
+                active = true;
+                audioEnded = false;
+                generatedMs = 0;
+                itemId = undefined;
+                tell(e);
               }
-              if (!voice.xaiTts && e.type === 'response.output_audio.delta' && e.response_id === responseId) {
-                itemId = e.item_id; utterance ||= randomUUID();
-                generatedMs += Buffer.from(e.delta, 'base64').length / 48;
-                batch.append(e.delta);
+              // Realtime supplies both the voice and its transcript. Reject
+              // late chunks from a cancelled, replaced or completed response.
+              if (active && e.response_id === responseId) {
+                if (e.type === 'response.output_audio.delta' && !audioEnded) {
+                  itemId = e.item_id;
+                  if (!utterance) {
+                    utterance = randomUUID();
+                    if (relay) {
+                      // Local relays have no agent.speak_started event. Use the
+                      // first frame to estimate elapsed time for interruptions.
+                      speakingAt = Date.now();
+                      tell({ type: 'avatar.speaking', value: true, responseLatencyMs: speechStoppedAt ? speakingAt - speechStoppedAt : null });
+                    }
+                  }
+                  generatedMs += Buffer.from(e.delta, 'base64').length / 48;
+                  batch.append(e.delta);
+                }
+                if (e.type === 'response.output_audio.done') finishAudio();
+                if (e.type === 'response.output_audio_transcript.delta' || e.type === 'response.output_audio_transcript.done') tell(e);
               }
-              if (!voice.xaiTts && e.type === 'response.output_audio.done' && e.response_id === responseId && utterance) { batch.flush(); send(avatar, { type: 'agent.speak_end', event_id: utterance }); }
               if (e.type === 'response.done' && active && e.response?.id === responseId) {
                 active = false;
-                if (e.response?.status === 'failed') { fail('chat_response', e.response?.status_details?.error); return; }
-                if (voice.xaiTts && e.response?.status === 'completed' && responseText.trim()) {
-                  tell({ type: 'response.output_audio_transcript.done', response_id: responseId, transcript: responseText });
-                  void speakWithXai(responseText.trim()).catch(error => fail('xai_tts', error));
-                }
+                if (e.response.status === 'failed') { fail('chat_response', e.response.status_details?.error); return; }
+                if (e.response.status === 'cancelled') interrupt(false);
+                else finishAudio();
               }
-              if (['input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'conversation.item.input_audio_transcription.completed', 'response.output_audio_transcript.delta', 'response.output_audio_transcript.done', 'response.created'].includes(e.type) && (!e.type.startsWith('response.output_audio_transcript.') || (!voice.xaiTts && e.response_id === responseId))) tell(e);
+              if (['input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'conversation.item.input_audio_transcription.completed'].includes(e.type)) tell(e);
               if (e.type === 'error') fail('chat_event', e.error);
             } catch { fail(); }
           });
